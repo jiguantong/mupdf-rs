@@ -265,6 +265,10 @@ impl Make {
         println!("cargo:rustc-link-search=native={build_dir}");
         println!("cargo:rustc-link-lib=static=mupdf");
         println!("cargo:rustc-link-lib=static=mupdf-third");
+        if target.os == "windows" {
+            // MuPDF 1.28+ `source/fitz/random.c` calls Win32 CryptoAPI from advapi32.
+            println!("cargo:rustc-link-lib=advapi32");
+        }
 
         Ok(())
     }

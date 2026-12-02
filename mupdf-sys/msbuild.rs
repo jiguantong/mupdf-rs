@@ -355,6 +355,9 @@ impl Msbuild {
 
         println!("cargo:rustc-link-lib=dylib=libmupdf");
         println!("cargo:rustc-link-lib=dylib=libthirdparty");
+        // MuPDF 1.28+ `source/fitz/random.c` calls Win32 CryptoAPI
+        // (`CryptAcquireContextA` / `CryptGenRandom` / `CryptReleaseContext`) from advapi32.
+        println!("cargo:rustc-link-lib=advapi32");
         // NB: no separate libtesseract/libleptonica directives are needed even with
         // the `tesseract` feature — MSVC "Link Library Dependencies" merges the
         // ProjectReference'd static libs into libmupdf.lib (it carries the
