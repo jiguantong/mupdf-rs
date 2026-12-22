@@ -206,32 +206,66 @@ fn patch_mupdf_sources(build_dir: &Path) -> Result<()> {
         }
     }
 
-    // The text filter builds selection/highlight-style glyph boxes using
-    // fz_advance_glyph, which reads the embedded font's own metrics. Some subset
-    // fonts report zero hmtx advances for ordinary glyphs even though the PDF
-    // supplies positive widths (/W, /Widths). The box then collapses to the glyph
-    // origin, making redaction at its edges sensitive to floating-point rounding.
-    // When the font advance is non-positive, use the positive PDF advance already
-    // computed by pdf_tos_make_trm. Preserve the existing box calculation for
-    // positive font advances; zero-width glyphs remain unchanged when their PDF
-    // advance is also zero.
+    // Patch MuPDF's PDF content-stream sanitize/redaction filter (`pdf-op-filter.c`):
+    // 1. Preserve PDF-declared `/W` / `/Widths` advance fallback for subset fonts with missing
+    //    `hmtx` advances while handling negative glyph advances (upstream Bug 709865, 4b85a3e548)
+    //    so negative-advance glyphs (including vertical writing modes) don't form invalid rects.
+    // 2. Fix PyMuPDF #5201 (upstream ab8c1a1b6a): update `sent_tm` to the end of the actually
+    //    emitted segment rather than after the first removed character, preventing trailing text
+    //    in `TJ` / `Tj` from shifting left into redaction boxes.
+    // 3. Compare font names by content via `safe_strcmp` and guard against NULL font names
+    //    (upstream Bug 709983, 48f2c3656b).
+    // 4. Emit a trailing `ET` in `pdf_close_sanitize_processor` when closing a stream still
+    //    inside a text object (upstream Bug 709984, 28f27872c7 + fb3be0429a).
     let path = build_dir.join("source/pdf/pdf-op-filter.c");
     let mut source =
         fs::read_to_string(&path).map_err(|e| format!("Unable to read {}: {e}", path.display()))?;
     source = source.replace("\r\n", "\n");
-    let old = "\t\t\tbbox.x1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);\n";
-    let new = "\t\t\tbbox.x1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);\n\t\t\tif (bbox.x1 <= 0 && adv > 0)\n\t\t\t\tbbox.x1 = adv;\n";
-    if !source.contains(new) {
-        if source.contains(old) {
-            source = source.replacen(old, new, 1);
-            fs::write(&path, source)
-                .map_err(|e| format!("Unable to write {}: {e}", path.display()))?;
-        } else {
-            println!(
-                "cargo:warning=Unable to patch redaction glyph width in {}; expected MuPDF filter snippet was not found",
-                path.display()
-            );
+    let mut filter_modified = false;
+    let filter_patches = [
+        (
+            "safe_strcmp helper (Bug 709983)",
+            "\treturn p->gstate;\n}\n\nstatic void filter_flush(fz_context *ctx, pdf_sanitize_processor *p, int flush)\n",
+            "\treturn p->gstate;\n}\n\nstatic int\nsafe_strcmp(const char *a, const char *b)\n{\n\tif (a == b)\n\t\treturn 0;\n\tif (a == NULL)\n\t\ta = \"\";\n\tif (b == NULL)\n\t\tb = \"\";\n\treturn strcmp(a, b);\n}\n\nstatic void filter_flush(fz_context *ctx, pdf_sanitize_processor *p, int flush)\n",
+        ),
+        (
+            "font name comparison (Bug 709983)",
+            "\t\t\tif (gstate->pending.text.font != gstate->sent.text.font ||\n\t\t\t\tgstate->pending.text.size != gstate->sent.text.size ||\n\t\t\t\tgstate->pending.text.fontname != gstate->sent.text.fontname)\n\t\t\t{\n\t\t\t\tgstate = ensure_pushed(ctx, p);\n\t\t\t\tif (p->super.chain->op_Tf)\n\t\t\t\t\tp->super.chain->op_Tf(ctx, p->super.chain, fz_cstring_from_string(gstate->pending.text.fontname), gstate->pending.text.font, gstate->pending.text.size);\n\t\t\t}\n",
+            "\t\t\tif (gstate->pending.text.font != gstate->sent.text.font ||\n\t\t\t\tgstate->pending.text.size != gstate->sent.text.size ||\n\t\t\t\tsafe_strcmp(\n\t\t\t\t\tfz_cstring_from_string(gstate->pending.text.fontname),\n\t\t\t\t\tfz_cstring_from_string(gstate->sent.text.fontname)))\n\t\t\t{\n\t\t\t\tgstate = ensure_pushed(ctx, p);\n\t\t\t\tif (gstate->pending.text.fontname != NULL && p->super.chain->op_Tf)\n\t\t\t\t\tp->super.chain->op_Tf(ctx, p->super.chain, fz_cstring_from_string(gstate->pending.text.fontname), gstate->pending.text.font, gstate->pending.text.size);\n\t\t\t}\n",
+        ),
+        (
+            "redaction glyph width and negative advance (Bug 709865 + PDF width fallback)",
+            "\t\tif (fontdesc->wmode == 0)\n\t\t{\n\t\t\tbbox.x0 = 0;\n\t\t\tbbox.y0 = fz_font_descender(ctx, fontdesc->font);\n\t\t\tbbox.x1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);\n\t\t\tbbox.y1 = fz_font_ascender(ctx, fontdesc->font);\n\t\t}\n\t\telse\n\t\t{\n\t\t\tfz_rect font_bbox = fz_font_bbox(ctx, fontdesc->font);\n\t\t\tbbox.x0 = font_bbox.x0;\n\t\t\tbbox.x1 = font_bbox.x1;\n\t\t\tbbox.y0 = 0;\n\t\t\tbbox.y1 = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 1);\n\t\t}\n",
+            "\t\tif (fontdesc->wmode == 0)\n\t\t{\n\t\t\tfloat glyph_adv = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 0);\n\t\t\tif (glyph_adv <= 0 && adv > 0)\n\t\t\t\tglyph_adv = adv;\n\t\t\tif (glyph_adv < 0)\n\t\t\t{\n\t\t\t\tbbox.x0 = glyph_adv;\n\t\t\t\tbbox.x1 = 0;\n\t\t\t}\n\t\t\telse\n\t\t\t{\n\t\t\t\tbbox.x0 = 0;\n\t\t\t\tbbox.x1 = glyph_adv;\n\t\t\t}\n\t\t\tbbox.y0 = fz_font_descender(ctx, fontdesc->font);\n\t\t\tbbox.y1 = fz_font_ascender(ctx, fontdesc->font);\n\t\t}\n\t\telse\n\t\t{\n\t\t\tfz_rect font_bbox = fz_font_bbox(ctx, fontdesc->font);\n\t\t\tfloat glyph_adv = fz_advance_glyph(ctx, fontdesc->font, p->tos.gid, 1);\n\t\t\tbbox.x0 = font_bbox.x0;\n\t\t\tbbox.x1 = font_bbox.x1;\n\t\t\tif (glyph_adv < 0)\n\t\t\t{\n\t\t\t\tbbox.y0 = glyph_adv;\n\t\t\t\tbbox.y1 = 0;\n\t\t\t}\n\t\t\telse\n\t\t\t{\n\t\t\t\tbbox.y0 = 0;\n\t\t\t\tbbox.y1 = glyph_adv;\n\t\t\t}\n\t\t}\n",
+        ),
+        (
+            "text redaction sent_tm tracking (PyMuPDF #5201)",
+            "static void\nfilter_string_to_segment(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *buf, size_t len, size_t *pos, int *inc)\n{\n\tfilter_gstate *gstate = p->gstate;\n\tpdf_font_desc *fontdesc = gstate->pending.text.font;\n\tunsigned char *end = buf + len;\n\tunsigned int cpt;\n\tint cid;\n\tint remove;\n\n\tbuf += *pos;\n\n\twhile (buf < end)\n\t{\n\t\tint uni;\n\n\t\t*inc = pdf_decode_cmap(fontdesc->encoding, buf, end, &cpt);\n\t\tbuf += *inc;\n\n\t\tcid = pdf_lookup_cmap(fontdesc->encoding, cpt);\n\t\tif (cid < 0)\n\t\t{\n\t\t\tuni = FZ_REPLACEMENT_CHARACTER;\n\t\t\tfz_warn(ctx, \"cannot encode character\");\n\t\t\tremove = 0;\n\t\t}\n\t\telse\n\t\t\tremove = filter_show_char(ctx, p, cid, &uni);\n\n\t\t/* FIXME: Should check for marking/non-marking! For\n\t\t * now assume space is the only non-marking. */\n\t\tif (cpt != 32)\n\t\t{\n\t\t\tif (remove)\n\t\t\t\tp->text_removed = 1;\n\t\t\telse\n\t\t\t\tp->text_sent = 1;\n\t\t}\n\n\t\tif (cpt == 32 && *inc == 1)\n\t\t\tfilter_show_space(ctx, p, gstate->pending.text.word_space);\n\n\t\t/* For every character we process (whether we remove it\n\t\t * or not), we consider any MCIDs that are in effect. */\n\t\tmcid_char(ctx, p, uni, remove);\n\t\tif (remove)\n\t\t\treturn;\n\t\t*pos += *inc;\n\t\t*inc = 0;\n\t}\n}\n\nstatic int\nfilter_string_in_segments(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *buf, size_t len,\n\tvoid (*send_segment)(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *seg, size_t len, pdf_obj *obj),\n\tpdf_obj *obj, int first)\n{\n\tsize_t j = 0;\n\twhile (j < len)\n\t{\n\t\tint inc;\n\t\tsize_t start = j;\n\t\tfz_matrix initial_tm = p->tos.tm;\n\t\tfilter_string_to_segment(ctx, p, buf, len, &j, &inc);\n\t\t/* Send start..j as a segment, and then if we haven't reached the end,\n\t\t * skip a single char, j+inc bytes. */\n\t\tif (start != j)\n\t\t{\n\t\t\t/* We have *some* chars to send at least */\n\n\t\t\t/* Nasty. We want to call 'send_segment' with the tos.tm being\n\t\t\t * what it was before we processed the segment. So stash the\n\t\t\t * new version, and restore the old one over the call. */\n\t\t\tfz_matrix new_tm = p->tos.tm;\n\t\t\tp->tos.tm = initial_tm;\n\t\t\t/* If we are the first thing actually sent, flush the gs. */\n\t\t\tif (first)\n\t\t\t\tfilter_flush(ctx, p, FLUSH_ALL);\n\t\t\tfirst = 0;\n\t\t\tsend_segment(ctx, p, buf+start, j-start, obj);\n\t\t\tp->tos.tm = new_tm;\n\t\t\tp->sent_tm = p->tos.tm;\n\t\t}\n\t\tj += inc;\n\t}\n\n\treturn first;\n}\n",
+            "static fz_matrix\nfilter_string_to_segment(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *buf, size_t len, size_t *pos, int *inc)\n{\n\tfilter_gstate *gstate = p->gstate;\n\tpdf_font_desc *fontdesc = gstate->pending.text.font;\n\tunsigned char *end = buf + len;\n\tunsigned int cpt;\n\tint cid;\n\tint remove;\n\n\tbuf += *pos;\n\n\twhile (buf < end)\n\t{\n\t\tint uni;\n\t\t/* If we remove this character, the segment ends here. */\n\t\tfz_matrix before = p->tos.tm;\n\n\t\t*inc = pdf_decode_cmap(fontdesc->encoding, buf, end, &cpt);\n\t\tbuf += *inc;\n\n\t\tcid = pdf_lookup_cmap(fontdesc->encoding, cpt);\n\t\tif (cid < 0)\n\t\t{\n\t\t\tuni = FZ_REPLACEMENT_CHARACTER;\n\t\t\tfz_warn(ctx, \"cannot encode character\");\n\t\t\tremove = 0;\n\t\t}\n\t\telse\n\t\t\tremove = filter_show_char(ctx, p, cid, &uni);\n\n\t\t/* FIXME: Should check for marking/non-marking! For\n\t\t * now assume space is the only non-marking. */\n\t\tif (cpt != 32)\n\t\t{\n\t\t\tif (remove)\n\t\t\t\tp->text_removed = 1;\n\t\t\telse\n\t\t\t\tp->text_sent = 1;\n\t\t}\n\n\t\tif (cpt == 32 && *inc == 1)\n\t\t\tfilter_show_space(ctx, p, gstate->pending.text.word_space);\n\n\t\t/* For every character we process (whether we remove it\n\t\t * or not), we consider any MCIDs that are in effect. */\n\t\tmcid_char(ctx, p, uni, remove);\n\t\tif (remove)\n\t\t\treturn before;\n\t\t*pos += *inc;\n\t\t*inc = 0;\n\t}\n\treturn p->tos.tm;\n}\n\nstatic int\nfilter_string_in_segments(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *buf, size_t len,\n\tvoid (*send_segment)(fz_context *ctx, pdf_sanitize_processor *p, unsigned char *seg, size_t len, pdf_obj *obj),\n\tpdf_obj *obj, int first)\n{\n\tsize_t j = 0;\n\twhile (j < len)\n\t{\n\t\tint inc;\n\t\tsize_t start = j;\n\t\tfz_matrix initial_tm = p->tos.tm;\n\t\tfz_matrix seg_end = filter_string_to_segment(ctx, p, buf, len, &j, &inc);\n\t\t/* Send start..j as a segment, and then if we haven't reached the end,\n\t\t * skip a single char, j+inc bytes. */\n\t\tif (start != j)\n\t\t{\n\t\t\t/* We have *some* chars to send at least */\n\n\t\t\t/* Nasty. We want to call 'send_segment' with the tos.tm being\n\t\t\t * what it was before we processed the segment. So stash the\n\t\t\t * new version, and restore the old one over the call. */\n\t\t\tfz_matrix new_tm = p->tos.tm;\n\t\t\tp->tos.tm = initial_tm;\n\t\t\t/* If we are the first thing actually sent, flush the gs. */\n\t\t\tif (first)\n\t\t\t\tfilter_flush(ctx, p, FLUSH_ALL);\n\t\t\tfirst = 0;\n\t\t\tsend_segment(ctx, p, buf+start, j-start, obj);\n\t\t\t/* sent_tm is updated to be only as far as we actually reached. */\n\t\t\tp->sent_tm = seg_end;\n\t\t\t/* p->tos.tm is updated to be where our caller thinks we reached. */\n\t\t\tp->tos.tm = new_tm;\n\t\t}\n\t\tj += inc;\n\t}\n\n\treturn first;\n}\n",
+        ),
+        (
+            "trailing ET on close (Bug 709984)",
+            "static void\npdf_close_sanitize_processor(fz_context *ctx, pdf_processor *proc)\n{\n\tpdf_sanitize_processor *p = (pdf_sanitize_processor*)proc;\n\twhile (!filter_pop(ctx, p))\n\t{\n\t\t/* Nothing to do in the loop, all work done above */\n\t}\n\tpdf_close_processor(ctx, p->super.chain);\n}\n",
+            "static void\npdf_close_sanitize_processor(fz_context *ctx, pdf_processor *proc)\n{\n\tpdf_sanitize_processor *p = (pdf_sanitize_processor*)proc;\n\tdo\n\t{\n\t\tif (p->in_BT)\n\t\t\tpdf_filter_ET(ctx, proc);\n\t}\n\twhile (!filter_pop(ctx, p));\n\tpdf_close_processor(ctx, p->super.chain);\n}\n",
+        ),
+    ];
+    for (patch_name, old, new) in filter_patches {
+        if source.contains(new) {
+            continue;
         }
+        if !source.contains(old) {
+            return Err(format!(
+                "Unable to patch {patch_name} in {}; expected MuPDF filter snippet was not found",
+                path.display()
+            )
+            .into());
+        }
+        source = source.replacen(old, new, 1);
+        filter_modified = true;
+    }
+    if filter_modified {
+        fs::write(&path, source)
+            .map_err(|e| format!("Unable to write {}: {e}", path.display()))?;
     }
 
     Ok(())
